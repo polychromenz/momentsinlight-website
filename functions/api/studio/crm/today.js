@@ -10,6 +10,7 @@ export async function onRequestGet({ env }) {
   if (!env.DB) return json({ error: 'The database isn’t connected (DB binding).' }, 500);
   const now = new Date().toISOString();
   const soon = new Date(Date.now() + 14 * 86400_000).toISOString();
+  const nzToday = new Date().toLocaleDateString('en-CA', { timeZone: 'Pacific/Auckland' });
   const stepCols = `s.id, s.job_id, s.step_key, s.kind, s.title, s.due_at, s.status, s.note, j.title AS job_title, j.job_type, j.event_date`;
   const [today, upcoming, jobs, gmail] = await Promise.all([
     env.DB.prepare(
@@ -22,10 +23,14 @@ export async function onRequestGet({ env }) {
        WHERE s.status = 'scheduled' AND s.due_at > ?1 AND s.due_at <= ?2 ORDER BY s.due_at LIMIT 50`,
     ).bind(now, soon).all(),
     env.DB.prepare(
-      `SELECT j.id, j.title, j.job_type, j.stage, j.event_date, j.venue, j.lead_source, j.created_at, c.email, c.phone, c.test
+      // next_appt: the job's next appointment from today (practice shoot, chat...), as "date|time|title",
+      // so the Active list can put the next piece of work at the top.
+      `SELECT j.id, j.title, j.job_type, j.stage, j.event_date, j.event_time, j.venue, j.lead_source, j.created_at, c.email, c.phone, c.test,
+         (SELECT a.date || '|' || COALESCE(a.start_time, '') || '|' || a.title FROM appointments a
+          WHERE a.job_id = j.id AND a.date >= ?1 ORDER BY a.date, a.start_time LIMIT 1) AS next_appt
        FROM jobs j JOIN clients c ON c.id = j.client_id
        WHERE j.stage IN ('lead', 'booked') ORDER BY j.created_at DESC LIMIT 200`,
-    ).all(),
+    ).bind(nzToday).all(),
     connection(env.DB),
   ]);
   return json({ mode: sendMode(env), gmail: gmail ? { email: gmail.email, connected_at: gmail.connected_at, calendar: String(gmail.scopes || '').includes('calendar.app.created') } : null, today: today.results, upcoming: upcoming.results, jobs: jobs.results });

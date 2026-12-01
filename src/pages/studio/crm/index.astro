@@ -34,8 +34,8 @@ import StudioLayout from '../../../layouts/StudioLayout.astro';
         <div class="list-head">
           <h2 class="list-title">Leads and jobs</h2>
           <div class="tabs" role="group" aria-label="Show">
+            <button type="button" data-stage="booked" class="on" title="Booked jobs, the next thing to do first">Active</button>
             <button type="button" data-stage="lead">Leads</button>
-            <button type="button" data-stage="booked" class="on">Booked</button>
             <button type="button" data-stage="past">Past</button>
             <button type="button" data-stage="lost">Not going ahead</button>
             <a class="spam-link" href="/studio/crm/spam" hidden>Spam</a>
@@ -85,7 +85,7 @@ import StudioLayout from '../../../layouts/StudioLayout.astro';
 
 <script>
   type Step = { id: number; job_id: number; kind: string; title: string; due_at: string; status: string; note: string; job_title: string; job_type: string; event_date: string | null };
-  type Job = { id: number; title: string; job_type: string; stage: string; event_date: string | null; venue: string; created_at: string };
+  type Job = { id: number; title: string; job_type: string; stage: string; event_date: string | null; event_time: string | null; venue: string; created_at: string; next_appt: string | null };
   const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector<T>(s)!;
   const esc = (s: unknown) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
   const nzDate = (d: string | null) => (d ? new Date(`${d}T12:00:00Z`).toLocaleDateString('en-NZ', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }) : '–');
@@ -223,17 +223,43 @@ import StudioLayout from '../../../layouts/StudioLayout.astro';
   // Clients filter: booked (a booked or past job), leads (an open enquiry, never booked), or didn't go ahead (the rest).
   let who = 'booked';
   const whoOf = (c: any) => c.jobs.some((j: any) => j.stage === 'booked' || j.stage === 'completed') ? 'booked' : c.jobs.some((j: any) => j.stage === 'lead') ? 'lead' : 'lost';
+  // A job's next activity from today: its next appointment or the event itself, whichever is sooner.
+  const nzToday = new Date().toLocaleDateString('en-CA', { timeZone: 'Pacific/Auckland' });
+  const shortDay = (d: string) => new Date(`${d}T12:00:00Z`).toLocaleDateString('en-NZ', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' }).replace(',', '');
+  const clock = (t: string) => new Date(`2000-01-01T${t}:00`).toLocaleTimeString('en-NZ', { hour: 'numeric', minute: t.endsWith(':00') ? undefined : '2-digit' }).replace(/\s/g, '');
+  function nextOf(j: Job) {
+    const c: { date: string; time: string; what: string }[] = [];
+    if (j.next_appt) { const [date, time, ...t] = j.next_appt.split('|'); c.push({ date, time, what: t.join('|') }); }
+    if (j.event_date && j.event_date >= nzToday) c.push({ date: j.event_date, time: j.event_time || '', what: j.job_type || 'The day' });
+    c.sort((a, b) => `${a.date} ${a.time}`.localeCompare(`${b.date} ${b.time}`));
+    const n = c[0];
+    if (!n) return null;
+    const days = Math.round((Date.parse(`${n.date}T00:00:00Z`) - Date.parse(`${nzToday}T00:00:00Z`)) / 86400_000);
+    const rel = days === 0 ? 'today' : days === 1 ? 'tomorrow' : `in ${days} days`;
+    return { key: `${n.date} ${n.time}`, what: n.what, label: `${shortDay(n.date)}${n.time ? `, ${clock(n.time)}` : ''} · ${rel}` };
+  }
   const renderJobs = async () => {
     const q = $<HTMLInputElement>('.people-search').value.trim().toLowerCase();
     const body = $('.jobs tbody');
-    if (stage === 'lead' || stage === 'booked') {
+    if (stage === 'booked') {
+      // Active (Tony, 2026-12-02): booked jobs, soonest next activity (practice shoot, chat, the
+      // wedding itself) first; jobs with nothing coming up (editing, no date yet) at the end.
+      head(['Name', 'Next', 'Type', 'Venue', 'Their date']);
+      const list = jobs.filter((j) => j.stage === 'booked' && matches(q, j.title, j.venue, j.job_type, (j as any).email)).map((j) => ({ j, n: nextOf(j) }));
+      const rank = (x: (typeof list)[number]) => (x.n ? `0 ${x.n.key}` : `1 ${x.j.event_date || '9999'}`);
+      list.sort((a, b) => rank(a).localeCompare(rank(b)));
+      body.innerHTML = list.length
+        ? list.map(({ j, n }) => `<tr><td><a href="/studio/crm/job?id=${j.id}">${esc(j.title)}</a>${testTag(j)}</td><td>${n ? `<strong class="next-what">${esc(n.what)}</strong> <span class="next-when">${esc(n.label)}</span>` : '<small class="muted">Nothing booked in</small>'}</td><td>${esc(j.job_type)}</td><td>${esc(j.venue)}</td><td>${nzDate(j.event_date)}</td></tr>`).join('')
+        : `<tr><td colspan="5" class="empty">${q ? 'Nothing matches.' : 'No booked jobs yet.'}</td></tr>`;
+      $('.list-count').textContent = `${list.length} active job${list.length === 1 ? '' : 's'}`;
+      return;
+    }
+    if (stage === 'lead') {
       head(['Name', 'Type', 'Date', 'Venue', 'Enquired']);
       const list = jobs.filter((j) => j.stage === stage && matches(q, j.title, j.venue, j.job_type, (j as any).email));
-      // Booked: the next wedding first (no date yet at the end); leads stay newest enquiry first.
-      if (stage === 'booked') list.sort((a, b) => (a.event_date || '9999').localeCompare(b.event_date || '9999'));
       body.innerHTML = list.length
         ? list.map((j) => `<tr><td><a href="/studio/crm/job?id=${j.id}">${esc(j.title)}</a>${testTag(j)}</td><td>${esc(j.job_type)}</td><td>${nzDate(j.event_date)}</td><td>${esc(j.venue)}</td><td>${when(j.created_at)}</td></tr>`).join('')
-        : `<tr><td colspan="5" class="empty">${q ? 'Nothing matches.' : `No ${stage === 'lead' ? 'open leads' : 'booked jobs'} yet.`}</td></tr>`;
+        : `<tr><td colspan="5" class="empty">${q ? 'Nothing matches.' : 'No open leads yet.'}</td></tr>`;
       return;
     }
     if (!other[stage]) {
@@ -415,6 +441,8 @@ import StudioLayout from '../../../layouts/StudioLayout.astro';
   .crm .jobs td { padding: 10px 8px; border-bottom: 1px solid #f3eee6; }
   .crm .jobs td a { color: var(--ink); font-weight: 600; }
   .crm .jobs .empty { color: #888; text-align: center; }
+  .crm .jobs .next-what { font-weight: 600; }
+  .crm .jobs .next-when { display: block; font-size: 13px; color: #777; }
   @media (max-width: 640px) { .crm .jobs th:nth-child(4), .crm .jobs td:nth-child(4) { display: none; } }
   .test-tag { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 8px 0; background: #fbf3df; color: #6b5310; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; vertical-align: 1px; }
 </style>
