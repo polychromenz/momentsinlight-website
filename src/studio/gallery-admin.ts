@@ -240,6 +240,24 @@ document.addEventListener('pointercancel', drop);
 document.addEventListener('click', async (e) => {
   const t = e.target as HTMLElement;
   if (t.closest('[data-order-open]')) return orderDialog();
+  // Sort by time taken (Tony, 2026-12-04): each section in camera-time order, e.g. when a second
+  // camera's photos all landed at the end. Reads the times from the stored originals.
+  const st = t.closest<HTMLButtonElement>('[data-sort-time]');
+  if (st) {
+    if (!await ask('Put the photos in every section in the order they were taken? Any order you’ve set by hand in this gallery will be replaced. (It goes by the camera clocks, so both cameras need to have been set to the same time.)')) return;
+    st.disabled = true;
+    const label = st.textContent;
+    let after = '', n = 0, r: any;
+    do {
+      st.textContent = `Reading times… ${n}`;
+      r = await tryApi('/api/studio/galleries/photos', 'POST', { action: 'sort_by_time', gallery_id: id, after });
+      if (!r) break;
+      after = r.after ?? ''; n += 120;
+    } while (!r.done);
+    st.textContent = label; st.disabled = false;
+    if (r?.done) { await load(); toast(r.without_time ? `Sorted. ${r.without_time} photo${r.without_time === 1 ? '' : 's'} had no time in the file, so they’re at the end of their sections.` : 'Sorted by time taken.'); }
+    return;
+  }
   const mv = t.closest<HTMLElement>('[data-omove]');
   if (mv) {
     const li = mv.closest('li')!;
@@ -373,12 +391,12 @@ dropBox.addEventListener('drop', async (e) => {
 
 function choose(files: File[], into?: string) {
   current = { files, into };
-  showPlan(plan(files, d, into));
+  plan(files, d, into).then(showPlan);
 }
 async function start() {
   if (!current || busy) return;
   busy = true; stop = false;
-  const p = plan(current.files, d, current.into);
+  const p = await plan(current.files, d, current.into);
   $('[data-start]').hidden = true; $('[data-stop]').hidden = false;
   const t0 = Date.now();
   const res = await run(id, p, d, (pr) => {
@@ -393,7 +411,7 @@ async function start() {
   await load();
   if (res) {
     toast(stop ? 'Stopped. Choose the same folder again to carry on.' : res.failed.length ? `Done, but ${res.failed.length} didn’t go. Choose the folder again to retry them.` : 'All photos added.');
-    showPlan(plan(current.files, d, current.into));
+    showPlan(await plan(current.files, d, current.into));
     if (!res.failed.length && !stop) $('.prog').textContent = 'All done. See them on the Photos tab.';
   }
 }

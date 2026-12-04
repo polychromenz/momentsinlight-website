@@ -2,12 +2,13 @@
 //   POST   /api/studio/galleries/photos { action: 'section', gallery_id, name, is_bw?, source_key? } -> { id }
 //   POST   /api/studio/galleries/photos { action: 'image', gallery_id, section_id, filename, width, height,
 //                                         sort_order, lightroom_id?, checksum?, taken_at? }  -> { id, existing }
+//   POST   /api/studio/galleries/photos { action: 'sort_by_time', gallery_id, after? } -> { done, after? | without_time }
 //   PUT    /api/studio/galleries/photos?id=…&size=original|web|thumb   (body: the JPEG)   -> { size, bytes }
 //   PATCH  /api/studio/galleries/photos { gallery_id, ids, set: { hidden?, is_hero?, section_id? } }
 //   PATCH  /api/studio/galleries/photos { gallery_id, section_id, order: [ids] }   (this section's photos, in order)
 //   DELETE /api/studio/galleries/photos { gallery_id, ids }   (photos and their files)
 import { json } from '../../../../functions-lib/studio.js';
-import { addSection, registerImage, storeFile } from '../../../../functions-lib/galleries.js';
+import { addSection, registerImage, sortByTime, storeFile } from '../../../../functions-lib/galleries.js';
 import { deleteImages } from '../../../../functions-lib/gallery-access.js';
 
 const galleryOf = (env, id) => env.DB.prepare('SELECT id FROM photo_galleries WHERE id = ?1').bind(String(id ?? '')).first();
@@ -20,6 +21,7 @@ export async function onRequestPost({ request, env }) {
     if (!g) return json({ error: 'That gallery doesn’t exist.' }, 404);
     if (d.action === 'section') return json({ id: await addSection(env, g.id, d) });
     if (d.action === 'image') return json(await registerImage(env, g.id, d));
+    if (d.action === 'sort_by_time') return json(await sortByTime(env, g.id, d.after ?? ''));
     return json({ error: 'What should happen?' }, 400);
   } catch (e) {
     return json({ error: e.message }, 400);

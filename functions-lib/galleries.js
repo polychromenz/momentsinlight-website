@@ -4,6 +4,8 @@
 // Storage (wrangler.toml):
 //   GALLERY_FILES  R2 bucket mil-galleries (private): full-size originals
 //   GALLERY_WEB    R2 bucket mil-galleries-web, public at photos.momentsinlight.co.nz: 2048px + 600px
+import { exifTakenAt } from './exif.js';
+
 export const PHOTOS = 'https://photos.momentsinlight.co.nz';
 export const SIZES = { original: null, web: 2048, thumb: 600 };
 export const TYPES = ['Wedding', 'Portraits', 'Headshots', 'Events'];
@@ -115,8 +117,8 @@ export async function registerImage(env, galleryId, input) {
     const have = await db.prepare('SELECT id FROM gallery_images WHERE gallery_id = ?1 AND lightroom_id = ?2').bind(galleryId, String(input.lightroom_id)).first();
     if (have) {
       // Width and height from the uploaded JPEG win over what the sender says (see storeFile).
-      await db.prepare('UPDATE gallery_images SET section_id = ?2, sort_order = ?3, filename = ?4, width = CASE WHEN has_original = 1 THEN width ELSE ?5 END, height = CASE WHEN has_original = 1 THEN height ELSE ?6 END, checksum = ?7 WHERE id = ?1')
-        .bind(have.id, input.section_id ?? null, Number(input.sort_order ?? 0), String(input.filename ?? '').slice(0, 200), input.width ?? null, input.height ?? null, input.checksum ?? null).run();
+      await db.prepare('UPDATE gallery_images SET section_id = ?2, sort_order = ?3, filename = ?4, width = CASE WHEN has_original = 1 THEN width ELSE ?5 END, height = CASE WHEN has_original = 1 THEN height ELSE ?6 END, checksum = ?7, taken_at = COALESCE(?8, taken_at) WHERE id = ?1')
+        .bind(have.id, input.section_id ?? null, Number(input.sort_order ?? 0), String(input.filename ?? '').slice(0, 200), input.width ?? null, input.height ?? null, input.checksum ?? null, input.taken_at ?? null).run();
       return { id: have.id, existing: true };
     }
   }
@@ -164,6 +166,9 @@ export async function storeFile(env, imageId, size, request) {
     // The photo's real width and height (as it's shown, after cropping), from the JPEG itself.
     const dims = jpegSize(bytes);
     if (dims) await env.DB.prepare('UPDATE gallery_images SET width = ?2, height = ?3 WHERE id = ?1').bind(imageId, dims.width, dims.height).run();
+    // When it was taken (camera clock), if the sender didn't say: galleries can sort by it.
+    const taken = exifTakenAt(bytes);
+    if (taken) await env.DB.prepare('UPDATE gallery_images SET taken_at = ?2 WHERE id = ?1 AND taken_at IS NULL').bind(imageId, taken).run();
   } else {
     await env.GALLERY_WEB.put(key, bytes, { httpMetadata: { contentType: 'image/jpeg', cacheControl: 'public, max-age=31536000, immutable' } });
     if (size === 'web') await env.DB.prepare('UPDATE gallery_images SET has_web = 1, web_bytes = ?2, web_crc = ?3 WHERE id = ?1').bind(imageId, bytes.length, crc32(bytes)).run();
@@ -182,4 +187,25 @@ export async function galleryDetail(env, galleryId) {
   const images = (await db.prepare('SELECT * FROM gallery_images WHERE gallery_id = ?1 ORDER BY sort_order, created_at').bind(galleryId).all()).results
     .map((i) => ({ ...i, web: i.has_web ? webUrl(galleryId, i.id, 'web', i.web_crc) : null, thumb: i.has_thumb ? webUrl(galleryId, i.id, 'thumb', i.web_crc) : null }));
   return { gallery: { ...g, settings: JSON.parse(g.settings || '{}') }, sections, images };
+}
+
+/** Sort by time taken (Tony, 2026-12-04): fills in each photo's taken_at from its stored original
+ *  (up to `batch` per call, from the id after `after`, so a big gallery takes a few calls), then,
+ *  once all are read, orders every section by it (file name breaks ties; no time goes last). */
+export async function sortByTime(env, galleryId, after = '', batch = 120) {
+  const db = env.DB;
+  const todo = (await db.prepare(`SELECT id FROM gallery_images WHERE gallery_id = ?1 AND taken_at IS NULL AND has_original = 1 AND id > ?2 ORDER BY id LIMIT ?3`).bind(galleryId, String(after), batch).all()).results;
+  for (const img of todo) {
+    const obj = await env.GALLERY_FILES.get(fileKey(galleryId, img.id, 'original'), { range: { offset: 0, length: 131072 } });
+    const taken = obj ? exifTakenAt(new Uint8Array(await obj.arrayBuffer())) : null;
+    if (taken) await db.prepare('UPDATE gallery_images SET taken_at = ?2 WHERE id = ?1').bind(img.id, taken).run();
+  }
+  if (todo.length === batch) return { done: false, after: todo[todo.length - 1].id };
+  await db.prepare(`UPDATE gallery_images SET sort_order = x.n FROM (
+      SELECT id, ROW_NUMBER() OVER (PARTITION BY section_id ORDER BY taken_at IS NULL, taken_at, sort_order, filename) - 1 AS n
+      FROM gallery_images WHERE gallery_id = ?1) x
+    WHERE gallery_images.id = x.id`).bind(galleryId).run();
+  const none = await db.prepare('SELECT COUNT(*) n FROM gallery_images WHERE gallery_id = ?1 AND taken_at IS NULL').bind(galleryId).first();
+  await db.prepare('UPDATE photo_galleries SET updated_at = ?2 WHERE id = ?1').bind(galleryId, new Date().toISOString()).run();
+  return { done: true, without_time: none.n };
 }

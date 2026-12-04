@@ -3,7 +3,9 @@
 // copies, then sends all three sizes. It can stop and carry on: photos already sent are skipped
 // (each is known by its section and file name), and half-sent ones finish.
 
-export type Job = { file: File; section: string; key: string; order: number };
+import { exifTakenAt } from '../../functions-lib/exif.js';
+
+export type Job = { file: File; section: string; key: string; order: number; taken: string | null };
 export type Plan = { sections: { name: string; is_bw: boolean; files: number; done: number }[]; jobs: Job[]; skipped: string[] };
 type Detail = { sections: any[]; images: any[] };
 
@@ -12,8 +14,18 @@ const natural = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 export const isBw = (name: string) => BW.test(name);
 const folderSection = (name: string) => (/^colou?r$/i.test(name) ? 'Colour' : /^(mono|b\s*\+?\s*w|black and white)$/i.test(name) ? 'Black and White' : name);
 
-/** Work out sections and photos from the chosen files (folder names → sections). */
-export function plan(files: File[], detail: Detail, intoSection?: string): Plan {
+/** When each photo was taken (camera clock), read from the start of the file; null if it doesn't say. */
+const takenCache = new WeakMap<File, string | null>();
+async function takenAt(f: File) {
+  if (takenCache.has(f)) return takenCache.get(f)!;
+  const t = exifTakenAt(new Uint8Array(await f.slice(0, 131072).arrayBuffer().catch(() => new ArrayBuffer(0))));
+  takenCache.set(f, t);
+  return t;
+}
+
+/** Work out sections and photos from the chosen files (folder names → sections). Each section is in
+ *  the order the photos were taken (so a second camera's photos fall in place), then file name. */
+export async function plan(files: File[], detail: Detail, intoSection?: string): Plan {
   const skipped: string[] = [];
   const by = new Map<string, File[]>();
   // Tony's Wedding Collection Export plugin saves <wedding>\Color\<section> and <wedding>\Mono\<section>
@@ -40,13 +52,21 @@ export function plan(files: File[], detail: Detail, intoSection?: string): Plan 
   for (const i of detail.images) if (i.status === 'ready') ready.add(`file:${secName.get(i.section_id)}/${String(i.filename).toLowerCase()}`);
   const names = [...by.keys()].sort(natural.compare);
   const jobs: Job[] = [];
+  const times = new Map<File, string | null>();
+  const all = [...by.values()].flat();
+  for (let k = 0; k < all.length; k += 24) await Promise.all(all.slice(k, k + 24).map(async (f) => times.set(f, await takenAt(f))));
   const sections = names.map((name) => {
-    const list = by.get(name)!.sort((a, b) => natural.compare(a.name, b.name));
+    const list = by.get(name)!.sort((a, b) => {
+      const ta = times.get(a), tb = times.get(b);
+      if (ta && tb && ta !== tb) return ta < tb ? -1 : 1;
+      if (!ta !== !tb) return ta ? -1 : 1; // no time: after the ones with a time
+      return natural.compare(a.name, b.name);
+    });
     let done = 0;
     list.forEach((file, order) => {
       const key = `file:${name}/${file.name}`;
       if (ready.has(key) || ready.has(`file:${name.toLowerCase()}/${file.name.toLowerCase()}`)) done++;
-      else jobs.push({ file, section: name, key, order });
+      else jobs.push({ file, section: name, key, order, taken: times.get(file) ?? null });
     });
     return { name, is_bw: isBw(name), files: list.length, done };
   });
@@ -103,7 +123,7 @@ export async function run(galleryId: string, p: Plan, detail: Detail, onProgress
     onProgress(prog);
     const bmp = await createImageBitmap(job.file);
     try {
-      const { id } = await api('/api/studio/galleries/photos', 'POST', { action: 'image', gallery_id: galleryId, section_id: sectionId.get(job.section), filename: job.file.name, width: bmp.width, height: bmp.height, sort_order: job.order, lightroom_id: job.key });
+      const { id } = await api('/api/studio/galleries/photos', 'POST', { action: 'image', gallery_id: galleryId, section_id: sectionId.get(job.section), filename: job.file.name, width: bmp.width, height: bmp.height, sort_order: job.order, lightroom_id: job.key, taken_at: job.taken });
       const had = known.get(job.key);
       const web = await resize(bmp, bmp.width, bmp.height, 2048, 0.86);
       const thumb = await resize(web.canvas, web.canvas.width, web.canvas.height, 600, 0.8);
